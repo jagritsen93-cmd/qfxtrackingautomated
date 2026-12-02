@@ -90,6 +90,16 @@ JS_CARDS = r"""
   return out.filter(c => c.title);
 }
 """
+# Format (2D / 3D / ...) exactly as the seat-map page prints it. If the page shows more than one
+# different format we do not guess: return '' and keep whatever was stored before.
+JS_FMT = r"""
+() => {
+  const found = new Set();
+  for (const m of (document.body.innerText || '').matchAll(/\b(2D|3D|4DX|IMAX(?:\s*3D)?)\b/gi))
+    found.add(m[1].toUpperCase().replace(/\s+/g, ' '));
+  return found.size === 1 ? [...found][0] : '';
+}
+"""
 JS_DAYS = r"""
 () => [...document.querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading]')]
   .filter(e => e.offsetParent !== null && /^\d{1,2}$/.test((e.innerText || '').trim()))
@@ -195,8 +205,26 @@ class Scraper:
         except Exception:                         # e.g. a "Super Hit" label covers the button
             btn.evaluate("el => el.click()")
 
+    def _confirm_rating(self, timeout_ms=2500):
+        """A-rated films show an 'Adult ... Cancel / Confirm' popup. Click Confirm so the page behind it
+        (dates, times, seat map) becomes usable again. Does nothing when there is no popup."""
+        p = self._tab()
+        for loc in (p.get_by_role("button", name=re.compile(r"^\s*confirm\s*$", re.I)),
+                    p.get_by_text(re.compile(r"^\s*confirm\s*$", re.I))):
+            try:
+                loc = loc.filter(visible=True)
+                loc.first.wait_for(state="visible", timeout=max(400, timeout_ms // 2))
+                loc.first.click(timeout=3000)
+                p.wait_for_timeout(800)
+                self.log("  (age-rating popup confirmed)")
+                return True
+            except Exception:
+                continue
+        return False
+
     def _wait_days(self):
         p = self._tab()
+        self._confirm_rating()
         try:
             p.wait_for_function("() => (%s)().length > 0" % JS_DAYS.strip(), timeout=20000)
         except Exception:
@@ -212,6 +240,7 @@ class Scraper:
         the visible time list to remain stable before returning.
         """
         p = self._tab()
+        self._confirm_rating(800)                # popup still open? it hides the dates from the page
         p.evaluate("""() => {
           try { window.__qfxDateChangeObserver?.disconnect(); } catch (e) {}
           window.__qfxDateLastMutation = 0;
@@ -304,7 +333,9 @@ class Scraper:
             try:
                 self._open_home()
                 self._click_buy(self._find_card(m["title"]))
-                days = self._wait_days()[: config.DISCOVER_DAYS]
+                days = self._wait_days()
+                if config.DISCOVER_DAYS:                       # None / 0 = every date shown on screen
+                    days = days[: config.DISCOVER_DAYS]
                 if not days:
                     self.log(f'  {m["title"]}: no dates listed')
                 for d in days:
@@ -355,9 +386,15 @@ class Scraper:
                 f"current page shows: {', '.join(available_times) or 'no times'}"
             )
         self._click_time(show["time"])
+        self._confirm_rating(1500)
         p.locator(".seat_cell").first.wait_for(timeout=20000)
         p.wait_for_timeout(5000)                           # let the seat colours finish rendering
-        return self._screenshot(p, out_path)
+        info = self._screenshot(p, out_path)
+        try:
+            info["fmt"] = p.evaluate(JS_FMT)
+        except Exception:
+            info["fmt"] = ""
+        return info
 
     def _screenshot(self, page, out_path):
         z, mult = float(config.PAGE_ZOOM), 1.0           # mult: converts JS rects -> screenshot px
@@ -439,6 +476,17 @@ class Scraper:
                 dump("3_after_day")
                 with open(f"{outdir}/times.json", "w") as f:
                     json.dump({"days": days, "times": p.evaluate(JS_TIMES)}, f, indent=1)
+                try:
+                    times = p.evaluate(JS_TIMES)
+                    if times:
+                        self._click_time(datastore.norm_time(times[0]))
+                        self._confirm_rating(1500)
+                        p.locator(".seat_cell").first.wait_for(timeout=20000)
+                        p.wait_for_timeout(2000)
+                        dump("4_seatmap")
+                        self.log(f"format read from page: {p.evaluate(JS_FMT) or '(none found)'}")
+                except Exception as e:
+                    self.log(f"probe: seat map step failed - {str(e).splitlines()[0]}")
         with open(f"{outdir}/network.json", "w", encoding="utf-8") as f:
             json.dump(net, f, indent=1, ensure_ascii=False)
         self.log(f"probe saved to {outdir}/")

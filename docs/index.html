@@ -69,12 +69,22 @@ async function load() {
     S.idx = idx;
     S.shows = days.flatMap(d => d.shows);
     if (!S.date || (S.date !== "all" && !idx.dates.includes(S.date)))
-      S.date = idx.dates.includes(idx.today) ? idx.today : (idx.dates[idx.dates.length - 1] || "all");
+      S.date = pickDate(idx);
     render();
   } catch (e) {
     $("#sub").textContent = "No data yet";
     $("#grid").innerHTML = '<p class="empty">Nothing published yet. Once the tracker runs, movies appear here.</p>';
   }
+}
+
+// Default day: today while it still has shows to come, otherwise the next day that has shows.
+function pickDate(idx) {
+  const today = idx.today, dates = idx.dates;
+  const upcoming = d => S.shows.some(s => s.date === d && minsToStart(s) > 0);
+  const future = dates.filter(d => d >= today);
+  return future.find(upcoming)                         // first day (today or later) with shows still to come
+      || (dates.includes(today) ? today : future[0])   // nothing upcoming: stay on today, else next listed day
+      || dates[dates.length - 1] || "all";
 }
 
 const cleanTitle = t => String(t || "").split("\n")[0].split(" | ")[0].trim();
@@ -149,6 +159,7 @@ function openMovie(slug) {
     const mins = minsToStart(s);
     const st = mins > 0
       ? (c ? "Tracking" : "Upcoming")
+      : mins > -10 ? "Tracking (final 10 min)"
       : c ? "Tracking finished" : "Not tracked";
     const prev = c && s.captures.length > 1
       ? c.sold - s.captures[s.captures.length - 2].sold : 0;

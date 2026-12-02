@@ -1,30 +1,27 @@
-# Box Office Tracker (QFX Pokhara)
+# Box Office Tracker (QFX Pokhara) - local version
 
-Finds movies + showtimes by itself, captures seat-map screenshots, estimates aggregate sold tickets and box office by show/movie, and publishes a dashboard.
+Finds movies + showtimes by itself, captures seat-map screenshots, estimates sold tickets and box office per show/movie, and shows a dashboard on your own PC. No GitHub needed.
 
-**Important:** revenue is an estimate from screenshot-detected sold seats multiplied by the configured ticket prices in `pricing.py`. It is not an official QFX collection figure. Screenshot colour detection can miss seats, so the dashboard reports detected-seat occupancy and flags suspicious captures for review. It does not record individual bookings or select seats.
+Revenue is an estimate (detected sold seats x the prices QFX shows on each seat map), not an official QFX figure.
 
-## Run it on your PC (24/7)
+## Setup (once)
     pip install -r requirements.txt
     playwright install chromium
-    python worker.py --discover --show     # test: does it find your movies and showtimes?
-    python worker.py --loop --push         # run forever; --push publishes to GitHub after each update
 
-If --discover finds nothing: `python worker.py --probe` and send me the `probe/` folder.
+## Run
+    python worker.py --discover --show     # test: finds movies + showtimes? (--show = watch the browser)
+    python serve.py --track                # website + tracker -> http://localhost:8000
+Or double-click `run_local.bat`.
 
-## Put the website on GitHub Pages
-1. Create a **public** GitHub repo and upload this folder (or `git push` it).
-2. Settings -> Pages -> Deploy from branch -> `main` and folder `/docs`.
-3. Settings -> Actions -> General -> Workflow permissions -> **Read and write**.
-4. Actions tab -> `tracker` -> Run workflow. After that it checks every 10 minutes. Tracking begins at 05:00 Nepal time. Every visible show for today and tomorrow is captured every 10 minutes until that show starts; the listing is also refreshed every 10 minutes. GitHub Actions can start a scheduled run a little late, so exact minute timing is not guaranteed.
+`python serve.py` alone shows the website only; `python worker.py --loop` runs only the tracker.
 
-Your site: `https://YOUR-NAME.github.io/REPO-NAME/`
+## How tracking works
+* Tracking starts at 05:00 Nepal time. Listings are refreshed every 5 min, for every date QFX shows on screen (no limit).
+* Each show today is captured every 10 min until it starts; shows on later days every 30 min (`FUTURE_DAY_INTERVAL_MIN`).
+* Prices and the 2D/3D format are read from the website on every capture - nothing is hardcoded.
+* QFX keeps the seat map listed for 10 minutes after the start. In that window it is captured 4 times:
+  +2, +4, +6 and +9 min (a 6:45 show -> 6:47, 6:49, 6:51, 6:54). Then tracking for that show finishes.
+* A-rated films show an age-confirmation popup; the tracker clicks "Confirm" automatically.
 
-Edit prices in `pricing.py`, timings in `config.py`.
-
-Successful original and annotated screenshots are retained in the `shots/` folder during a run and uploaded as a GitHub Actions artifact for 14 days. Download the artifact from the workflow run when you need to audit a capture. Locally, screenshots remain in `shots/` until you remove them.
-
-## View it on your PC (localhost)
-    python serve.py            # website only -> http://localhost:8000
-    python serve.py --track    # website + tracker running in the background
-On Windows you can double-click `run_local.bat`. Don't run this at the same time as the GitHub Action, or the two will conflict on `docs/data`.
+Edit timings in `config.py` (`POST_START_SLOTS_MIN`, `INTERVAL_MIN`, ...).
+Screenshots are kept in `shots/` for checking and deleted automatically after 24 hours (`SHOT_KEEP_HOURS` in `config.py`).

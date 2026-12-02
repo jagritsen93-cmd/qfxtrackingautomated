@@ -115,6 +115,7 @@ def mark_fail(date, key, err):
     def f(s):
         s["fails"] = s.get("fails", 0) + 1
         s["error"] = str(err)[:200]
+        s["fail_at"] = f"{pricing.now():%Y-%m-%dT%H:%M:%S}"
     return _update(date, key, f)
 
 

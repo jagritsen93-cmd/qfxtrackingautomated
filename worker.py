@@ -1,16 +1,14 @@
-"""The whole tracker in one script. Finds movies + showtimes by itself, captures the seat maps that are
-due, stores everything in docs/data/*.json (which the website reads) and can publish to GitHub.
+"""The whole tracker in one script (runs locally). Finds movies + showtimes by itself, captures the seat
+maps that are due and stores everything in docs/data/*.json (which the local website reads).
 
-  python worker.py --once              one cycle (what GitHub Actions / a scheduler runs)
-  python worker.py --loop --push       24/7 on your own PC: repeat every minute, publish after each change
-  python worker.py --check             print work=true/false (is a browser needed right now?)
+  python worker.py --once              one cycle
+  python worker.py --loop              keep running on your PC (checks every few seconds)
   python worker.py --discover          only read movies + showtimes (good first test)
   python worker.py --probe             save what the browser sees into probe/ (for debugging)
 Add --show to watch the browser window.
 """
 import argparse
 import os
-import subprocess
 import time
 from datetime import datetime, timedelta
 
@@ -31,30 +29,59 @@ def tracking_active(now=None):
     return now.hour >= config.TRACKING_START_HOUR
 
 
+def mins_to_start(s, now):
+    return (ds.show_start(s["date"], s["time"]) - now).total_seconds() / 60
+
+
+def is_due(s, now):
+    mins = mins_to_start(s, now)                    # negative once the show has started
+    elapsed = -mins
+    if elapsed > config.AFTER_START_WINDOW_MIN:     # seat map no longer listed: tracking is over
+        return False
+    if s.get("fails", 0) >= 4:                      # time listed but repeatedly fails to open
+        return False
+    if s.get("fail_at"):                            # short pause after a failed attempt
+        if (now - datetime.fromisoformat(s["fail_at"])).total_seconds() < 45:
+            return False
+    caps = s["captures"]
+    if not caps:
+        return True
+    last_at = datetime.fromisoformat(caps[-1]["at"])
+    if elapsed < 0:                                 # before the show: every INTERVAL_MIN
+        every = config.INTERVAL_MIN if s["date"] == f"{now:%Y-%m-%d}" else config.FUTURE_DAY_INTERVAL_MIN
+        return (now - last_at).total_seconds() / 60 >= every
+    # After the start: fixed slots (+2, +4, +6, +9 min). A slot is due once reached, unless the
+    # previous capture was already taken after that slot began.
+    lead = config.SLOT_LEAD_MIN
+    passed = [x for x in config.POST_START_SLOTS_MIN if elapsed >= x - lead]
+    if not passed:
+        return False
+    last_elapsed = -mins_to_start(s, last_at)
+    return last_elapsed < max(passed) - lead
+
+
 def due_shows(now=None):
-    """Capture every discovered show today/tomorrow every interval until its start."""
+    """Shows on ANY day QFX has listed (today onwards) that need a capture right now, earliest first."""
     now = now or pricing.now()
     if not tracking_active(now):
         return []
-
     out = []
-    # QFX may expose tomorrow's listings before that day begins. Track them as
-    # soon as visible, alongside every remaining show today.
-    for d in (now, now + timedelta(days=1)):
-        date = f"{d:%Y-%m-%d}"
+    today = f"{now:%Y-%m-%d}"
+    for date in ds.list_dates():
+        if date < today:
+            continue
         for s in ds.load_day(date)["shows"]:
-            mins = (ds.show_start(s["date"], s["time"]) - now).total_seconds() / 60
-            # A show is no longer tracked once its scheduled start time arrives.
-            if mins <= 0:
-                continue
-            if s.get("fails", 0) >= 4:  # time listed but repeatedly fails to open
-                continue
-            if s["captures"]:
-                age = (now - datetime.fromisoformat(s["captures"][-1]["at"])).total_seconds() / 60
-                if age < config.INTERVAL_MIN:
-                    continue
-            out.append(s)
+            if is_due(s, now):
+                out.append(s)
+    out.sort(key=lambda s: ds.show_start(s["date"], s["time"]))
     return out
+
+
+def in_final_window(shows, now=None):
+    """True when a due show has already started (its 10-minute seat-map window is running)."""
+    now = now or pricing.now()
+    return any(mins_to_start(s, now) <= 0 for s in shows)
+
 
 def need_discover(now=None, force=False):
     now = now or pricing.now()
@@ -121,8 +148,7 @@ def run_capture(sc, show):
         tier_counts.append({"name": t["name"], "price": t["price"], "sold": t["sold"],
                             "available": t["available"], "reserved": t["reserved"],
                             "total": t["total"], "revenue": t["revenue"]})
-    plat_price = next((t["price"] for t in r["tiers"] if t["name"].upper() == "PLATINUM"), 0)
-    fmt = pricing.infer_fmt(show["date"], plat_price) if plat_price else ""
+    fmt = info.get("fmt", "")                              # 2D/3D as printed on the QFX page ('' = not found, keep old)
     mins = int((ds.show_start(show["date"], show["time"]) - now).total_seconds() // 60)
 
     # Compare against the previous screenshot for this same show. Large changes
@@ -156,11 +182,33 @@ def run_capture(sc, show):
     return True
 
 
+def cleanup_shots():
+    """Delete screenshots older than SHOT_KEEP_HOURS from shots/."""
+    if not config.SHOT_KEEP_HOURS or not os.path.isdir(config.SHOT_DIR):
+        return
+    cutoff = time.time() - config.SHOT_KEEP_HOURS * 3600
+    removed = 0
+    for f in os.listdir(config.SHOT_DIR):
+        p = os.path.join(config.SHOT_DIR, f)
+        try:
+            if os.path.isfile(p) and f.lower().endswith(".png") and os.path.getmtime(p) < cutoff:
+                os.remove(p)
+                removed += 1
+        except OSError:
+            pass
+    if removed:
+        log(f"cleaned up {removed} old screenshot(s)")
+
+
 def run_cycle(force_discover=False, headless=None):
     """Returns True if the browser was used."""
+    cleanup_shots()
     from scraper import Scraper                            # imported late: --check must work without Playwright
     disc = need_discover(force=force_discover)
-    if not disc and not due_shows():
+    due = due_shows()
+    if disc and not force_discover and in_final_window(due):
+        disc = False                                       # a show's final window is running: capture first, discover later
+    if not disc and not due:
         return False
     with Scraper(headless=headless, log=log) as sc:
         if disc:
@@ -174,29 +222,14 @@ def run_cycle(force_discover=False, headless=None):
     return True
 
 
-# ------------------------------------------------------------------ publishing
-def push():
-    def git(*a):
-        return subprocess.run(["git", *a], capture_output=True, text=True)
-    git("add", "docs")
-    if git("diff", "--cached", "--quiet").returncode == 0:
-        return
-    git("commit", "-m", f"data {pricing.now():%Y-%m-%d %H:%M}")
-    r = git("push")
-    log("published" if r.returncode == 0 else f"push failed: {r.stderr.strip()[:200]}")
-
-
 # ------------------------------------------------------------------ command line
 def main():
     ap = argparse.ArgumentParser()
-    for f in ("--once", "--loop", "--check", "--discover", "--probe", "--push", "--show"):
+    for f in ("--once", "--loop", "--discover", "--probe", "--show"):
         ap.add_argument(f, action="store_true")
     a = ap.parse_args()
     headless = False if a.show else None
 
-    if a.check:
-        print("work=" + ("true" if need_discover() or due_shows() else "false"))
-        return
     if a.probe or a.discover:
         from scraper import Scraper
         with Scraper(headless=headless, log=log) as sc:
@@ -207,21 +240,18 @@ def main():
                 ds.write_index()
         return
     if a.loop:
-        log("tracking 24/7 - Ctrl+C to stop")
+        log("tracking - Ctrl+C to stop")
         while True:
             try:
-                if run_cycle(headless=headless) and a.push:
-                    push()
+                run_cycle(headless=headless)
             except KeyboardInterrupt:
                 raise
             except Exception as e:
                 log(f"cycle error: {str(e).splitlines()[0]}")
-            time.sleep(60)
+            time.sleep(config.LOOP_SLEEP_SEC)
     else:
         used = run_cycle(headless=headless)
         log("done" if used else "nothing due right now")
-        if used and a.push:
-            push()
 
 
 if __name__ == "__main__":
